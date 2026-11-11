@@ -159,12 +159,16 @@ def _write_section(doc, heading, sec, m, d):
         _add_par(doc, '%d月%d日，当日无符合条件（距末例天数≤5或>40000、防控区类型为核心区/警戒区）的%s监测数据。'
                  % (m, d, metric), 16, _JUSTIFY, indent_chars=2, line_pt=28)
         return
+    # 全部达标（风险点位为 0）时不写“；0个监测点X为低中高风险，占0.0%（0/总）”这一段（D80）
+    risk_clause = ''
+    if sec['risk_num'] > 0:
+        risk_clause = '；%d个监测点%s为低中高风险，占%.1f%%（%d/%d）' % (
+            sec['risk_num'], metric, sec['risk_rate'], sec['risk_num'], sec['total'])
     overview = ('%d月%d日，对%s共%d个地市%d个县区%d个镇街%d个村居/监测点开展了蚊媒密度应急监测。'
-                '监测结果显示：%d个监测点%s达标准要求，达标率为%.1f%%（%d/%d）；'
-                '%d个监测点%s为低中高风险，占%.1f%%（%d/%d）。') % (
+                '监测结果显示：%d个监测点%s达标准要求，达标率为%.1f%%（%d/%d）%s。') % (
         m, d, sec['city_list'], sec['city_num'], sec['district_num'], sec['street_num'],
         sec['point_num'], sec['ok_num'], metric, sec['ok_rate'], sec['ok_num'], sec['total'],
-        sec['risk_num'], metric, sec['risk_rate'], sec['risk_num'], sec['total'])
+        risk_clause)
     _add_par(doc, overview, 16, _JUSTIFY, indent_chars=2, line_pt=28)
     for level in ('高风险', '中风险', '低风险'):
         elems = sec['risk_lists'][level]
