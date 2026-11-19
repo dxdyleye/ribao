@@ -22,7 +22,7 @@ from .pipeline import round1
 import re
 
 _INTERNAL_COLS = ('_yellow', '_deleted', '_modified', '_K', '_conv', '_orig', '_in_bi', '_src',
-                  '_dropped', '_社区', '_地址1', '_地址2', '_flight', '_nan', '_audit_red', '_days',
+                  '_dropped', '_社区', '_地址1', '_地址2', '_flight', '_nan', '_audit_red', '_days', '_similar',
                   '_type', '_区县')
 _NUM_COLS = ('监测指标值', 'BI*', 'ADI*', '原BI值', '原SSI值', '转换后的SSI值', '最终BI值')
 _CENTER = Alignment(horizontal='center', vertical='center')
@@ -69,6 +69,16 @@ def _community_sort_key(mp):
     return _pinyin_key(s[:i] if i >= 0 else s)
 
 
+
+def _addr_sort_key(mp):
+    """D82：社区内再按“最小区分地址”聚在一起（同一地址的核心区/警戒区相邻）。
+
+    取监测地点去掉末尾“（第N天）”“（核心区/警戒区）”后的部分（含社区名+地址），按拼音升序。
+    例：碧湖社区（碧桂园假日半岛翠岭云天）（核心区）→（警戒区）→ 碧湖社区（雅韵艺术托育中心）（核心区）→（警戒区）。
+    """
+    base, _ = _mp_base_and_type(mp)
+    return _pinyin_key(base)
+
 def _cell_font(size, text, bold=False, italic=False):
     """含中文 -> 仿宋_GB2312；纯英文/数字 -> Times New Roman（xlsx 每格单一字体名）"""
     f = Font(name=C.FONT_CN if _has_cjk(text) else C.FONT_EN)
@@ -107,7 +117,8 @@ def _merge_same_values(ws, col_idx):
 
 def _write_sheet(writer, name, df, flag_col=None, risk_cols=None, risk_src=None,
                  drop_cols=None, merge_cols=None, center=False, header_rename=None, font_size=None,
-                 borders=False, header_bold=False, italic_bold_col=None, flag_cols=None):
+                 borders=False, header_bold=False, italic_bold_col=None, flag_cols=None,
+                 extra_flags=None):
     """写入一个 Sheet。
 
     - flag_col：真值列，整行按 FILL_YELLOW/FILL_RED/FILL_LIGHT_RED 填充（计算过程表标记用）；
@@ -122,7 +133,9 @@ def _write_sheet(writer, name, df, flag_col=None, risk_cols=None, risk_src=None,
     - font_size：单元格字号（None 用默认）；所有单元格中文字体 仿宋_GB2312、英文 Times New Roman；
     - borders：为有内容的单元格（含表头）显示全部框线（细线）；
     - header_bold：标题行（表头）加粗；
-    - italic_bold_col：该真值列标记的行整行斜体加粗（飞行监测数据用）。
+    - italic_bold_col：该真值列标记的行整行斜体加粗（飞行监测数据用）；
+    - extra_flags：[(真值列, 要填充的列名列表, 颜色)]，在 flag_col 之后追加的定向填充
+      （如整合表“监测地点”极度相似时只给该列标红）。
     """
     out = _strip_internal(df)
     if drop_cols:
@@ -213,6 +226,20 @@ def _write_sheet(writer, name, df, flag_col=None, risk_cols=None, risk_src=None,
                 for c_idx in fill_cols:
                     ws.cell(row=r_idx, column=c_idx).fill = fill
 
+    # 定向追加填充（如 D81：整合表“监测地点”极度相似的行只给该列标红）
+    for flag, cols, color in (extra_flags or []):
+        if flag not in df.columns:
+            continue
+        out_cols = list(out.columns)
+        fill_cols = [i + 1 for i, c in enumerate(out_cols) if c in cols]
+        if not fill_cols:
+            continue
+        fill = PatternFill('solid', fgColor=color)
+        for r_idx, (_, row) in enumerate(df.iterrows(), start=2):
+            if bool(row.get(flag)):
+                for c_idx in fill_cols:
+                    ws.cell(row=r_idx, column=c_idx).fill = fill
+
     # 纵向合并连续相同单元格
     if merge_cols:
         for col_name in merge_cols:
@@ -250,10 +277,11 @@ def _sort_like_integrated(df):
     df['_k1'] = df['区县'].map(_pinyin_key)
     df['_k2'] = df['街道'].map(_pinyin_key)
     df['_kcomm'] = df['监测地点'].map(_community_sort_key)
+    df['_kaddr'] = df['监测地点'].map(_addr_sort_key)     # D82：社区内先按地址聚在一起
     df['_ktype'] = df['监测地点'].map(_type_sort_key)
     df['_k3'] = df['监测地点'].map(_pinyin_key)
-    df = df.sort_values(['_city_idx', '_k1', '_k2', '_kcomm', '_ktype', '_k3'], kind='stable') \
-        .drop(columns=['_city_idx', '_k1', '_k2', '_kcomm', '_ktype', '_k3']).reset_index(drop=True)
+    df = df.sort_values(['_city_idx', '_k1', '_k2', '_kcomm', '_kaddr', '_ktype', '_k3'], kind='stable') \
+        .drop(columns=['_city_idx', '_k1', '_k2', '_kcomm', '_kaddr', '_ktype', '_k3']).reset_index(drop=True)
     return df
 
 
@@ -397,7 +425,8 @@ def write_monitoring_workbook(path, bi_final, adi_final, deletions):
         _write_sheet(writer, 'BI+ADI整合表', integrated, risk_src={'ADI*': 'ADI风险', 'BI*': 'BI风险'},
                      drop_cols=['ADI风险', 'BI风险'], merge_cols=['地市'], center=True,
                      font_size=C.SIZE_XIAOSI, borders=True, header_bold=True, italic_bold_col='_flight',
-                     flag_col='_nan', flag_cols=['区县', '街道', '监测地点'])
+                     flag_col='_nan', flag_cols=['区县', '街道', '监测地点'],
+                     extra_flags=[('_similar', ['监测地点'], C.FILL_RED)])
         _write_sheet(writer, '地址字段过长过短-供审核', len_audit,
                      risk_src={'ADI*': 'ADI风险', 'BI*': 'BI风险'},
                      drop_cols=['ADI风险', 'BI风险'], merge_cols=['地市'], center=True,
@@ -462,6 +491,70 @@ def _unify_mp_by_address(bi, adi):
         return frame
 
     return apply_unify(bi), apply_unify(adi)
+
+
+_MP_TYPE_RE = re.compile(r'（(核心区|警戒区)）$')
+_MP_DAY_RE = re.compile(r'（第\d+天）$')
+
+
+def _mp_base_and_type(mp):
+    """把整合表展示用“监测地点”拆成 (基础名, 防控区类型)：去掉末尾“（第N天）”与“（核心区/警戒区）”。"""
+    s = str(mp)
+    s = _MP_DAY_RE.sub('', s)
+    m = _MP_TYPE_RE.search(s)
+    typ = m.group(1) if m else ''
+    if m:
+        s = s[:m.start()]
+    return s, typ
+
+
+def _near_dup(a, b):
+    """D81：判断两个基础名是否“极度相似”——短的那个可由长的删除**一段连续字符**得到（长度差≤4）。
+
+    例：`东江华庭` 与 `东江华庭小区`（插入“小区”）、
+        `柏爵.设计师海景轻居（金沙湾风景区店）35层03房` 与
+        `柏爵.设计师海景轻居（湛江金沙湾风景区店）35层03房`（插入“湛江”）→ 相似；
+    地址编号不同（如 `岭下村（A22栋）` 与 `岭下村（A43栋）`）属替换，不算相似。
+    """
+    if not a or not b or a == b:
+        return False
+    short, long = (a, b) if len(a) <= len(b) else (b, a)
+    diff = len(long) - len(short)
+    if diff <= 0 or diff > 3:
+        return False
+    for i in range(len(long) - diff + 1):
+        if long[:i] + long[i + diff:] == short:
+            return True
+    return False
+
+
+def _mark_similar_mp(m):
+    """D81：在 (地市, 区县, 街道, 防控区类型) 内，把“监测地点”极度相似（近重复）的行标出来。
+
+    返回布尔 Series：True = 该行与同组另一行的监测地点极度相似（需人工核查是否同一地点）。
+    """
+    flag = pd.Series([False] * len(m), index=m.index)
+    if m.empty or '监测地点' not in m.columns:
+        return flag
+    keys = {}
+    for i, row in m.iterrows():
+        base, typ = _mp_base_and_type(row.get('监测地点'))
+        if not base:
+            continue
+        key = (str(row.get('地市')), str(row.get('区县')), str(row.get('街道')), typ)
+        keys.setdefault(key, []).append((i, base))
+    for _, items in keys.items():
+        n = len(items)
+        if n < 2:
+            continue
+        for x in range(n):
+            for y in range(x + 1, n):
+                i, a = items[x]
+                j, b = items[y]
+                if _near_dup(a, b):
+                    flag.at[i] = True
+                    flag.at[j] = True
+    return flag
 
 
 def _build_integrated_frame(bi, adi):
@@ -533,13 +626,15 @@ def _build_integrated_frame(bi, adi):
     m['_k1'] = m['区县'].map(_pinyin_key)
     m['_k2'] = m['街道'].map(_pinyin_key)
     m['_kcomm'] = m['监测地点'].map(_community_sort_key)   # 同一社区聚在一起
-    m['_ktype'] = m['监测地点'].map(_type_sort_key)        # 社区内 核心区 → 警戒区
+    m['_kaddr'] = m['监测地点'].map(_addr_sort_key)        # D82：社区内先按地址聚在一起
+    m['_ktype'] = m['监测地点'].map(_type_sort_key)        # 同一地址内 核心区 → 警戒区
     m['_k3'] = m['监测地点'].map(_pinyin_key)
-    m = m.sort_values(['_city_idx', '_k1', '_k2', '_kcomm', '_ktype', '_k3'], kind='stable') \
-        .drop(columns=['_k1', '_k2', '_kcomm', '_ktype', '_k3']).reset_index(drop=True)
+    m = m.sort_values(['_city_idx', '_k1', '_k2', '_kcomm', '_kaddr', '_ktype', '_k3'], kind='stable') \
+        .drop(columns=['_k1', '_k2', '_kcomm', '_kaddr', '_ktype', '_k3']).reset_index(drop=True)
     m['监测地点'] = m['_mp_disp']          # 排序（按基础监测地点）后换展示文本
+    m['_similar'] = _mark_similar_mp(m)     # D81：监测地点“极度相似”（近重复）标记
     return m[['地市', '区县', '街道', '监测地点', 'ADI*', 'ADI风险', 'BI*', 'BI风险',
-              '_社区', '_区县', '_地址1', '_地址2', '_flight', '_nan', '_modified']]
+              '_社区', '_区县', '_地址1', '_地址2', '_flight', '_nan', '_similar', '_modified']]
 
 
 def _display_frame(final, value_col):
