@@ -132,7 +132,8 @@ def process_file(input_path, output_dir, year, month, day, exclude=None, flight_
     # 4 基础数据集 Excel（BI/ADI基础数据集 + 乱码处理）
     logmsg('正在生成基础数据集Excel…')
     p = os.path.join(out_dir, C.base_xlsx_name(year, month, day))
-    excel_output.write_base_workbook(p, res.base_bi, res.base_adi, res.messy_bi, res.messy_adi)
+    excel_output.write_base_workbook(p, res.base_bi, res.base_adi, res.messy_bi, res.messy_adi,
+                                   date_issues=res.date_issues)
     paths.append(p)
 
     logmsg('全部完成。')

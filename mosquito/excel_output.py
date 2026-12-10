@@ -292,14 +292,18 @@ def write_calc_workbook(path, calc_sheets):
             _write_sheet(writer, name, _sort_like_integrated(df), flag_col=flag)
 
 
-def write_base_workbook(path, base_bi, base_adi, messy_bi, messy_adi):
+def write_base_workbook(path, base_bi, base_adi, messy_bi, messy_adi, date_issues=None):
     """基础数据集 Excel：基础数据集_MM月DD日.xlsx
     Sheet1「BI基础数据集」/ Sheet2「ADI基础数据集」：基础数据集拆分，列 =
     地市 | 地市-区/县/市-街道/乡/镇 | 区县 | 社区/村居 | 监测地点 | 监测地址（地图定位版）|
     监测地址（手填）| 监测时间（年/月/日）| 监测方法 | 监测指标值；按一览表排序规则排序。
     Sheet3「距首例和末例天数乱码处理（BI）」/ Sheet4「距首例和末例天数乱码处理（ADI）」：
     末例>40000 且 首例>40000 的记录，在基础数据集列基础上新增 最初监测日期、距输入日期天数；
-    被放弃（间隔 > 5 天）的行背景浅红（FFC7CE）。"""
+    被放弃（间隔 > 5 天）的行背景浅红（FFC7CE）。
+    Sheet5「日期有问题的数据」（D83）：首例/末例病例报告时间晚于监测日期、或首例晚于末例的记录，
+    列 = 地市、区县、街道、地市-区/县/市-街道/乡/镇、社区/村居、监测地址（地图定位版）、
+    监测地址（手填全名）、防控区类型、监测地点、监测方法、监测指标值、首例病例报告时间、
+    末例病例报告时间、监测日期、存在问题；无此类记录时仅写表头。"""
     def _out(frame, extra=None):
         df = _sort_like_integrated(frame)
         df = df.drop(columns=['街道'], errors='ignore')
@@ -311,6 +315,11 @@ def write_base_workbook(path, base_bi, base_adi, messy_bi, messy_adi):
                      flag_col='_dropped', font_size=C.SIZE_14)
         _write_sheet(writer, '距首例和末例天数乱码处理（ADI）', _out(messy_adi),
                      flag_col='_dropped', font_size=C.SIZE_14)
+        if date_issues is not None:      # D83：日期有问题的数据
+            di = date_issues.copy()
+            if not di.empty and set(['地市', '区县', '街道', '监测地点']).issubset(di.columns):
+                di = _sort_like_integrated(di)
+            _write_sheet(writer, '日期有问题的数据', di, font_size=C.SIZE_14)
 
 
 
@@ -383,40 +392,43 @@ def write_monitoring_workbook(path, bi_final, adi_final, deletions):
         | integrated['街道'].map(_cjk_count).ge(6)
     short_dist = integrated['区县'].map(_len_le1) & (integrated['区县'].astype(str).str.strip() != '-')
     short_mask = short_dist | integrated['街道'].map(_len_le1)
-    long_audit = integrated[long_mask].copy()
-    short_audit = integrated[short_mask].copy()
-    short_audit['_audit_red'] = True
-    parts = [long_audit]
-    if not long_audit.empty and not short_audit.empty:
-        parts.append(pd.DataFrame([{c: '' for c in long_audit.columns}]))   # 空一行分隔
-    if not short_audit.empty:
-        parts.append(short_audit)
-    len_audit = pd.concat(parts, ignore_index=True) if parts else long_audit
-    if '_audit_red' not in len_audit.columns:
-        len_audit['_audit_red'] = False
-    else:
-        len_audit['_audit_red'] = len_audit['_audit_red'].fillna(False)
-    # 地址-供审核（原「列名空白-供审核」）：两部分数据，中间空一行。
-    #   第一部分：整合表中“地市/区县/社区村居”空白的条目，审核原因 = “地址列存在空白”；
-    #   第二部分：整合表中经过最小地址区分处理的行（_modified），整行浅红，审核原因 = “经过最小地址区分，需要审核”。
-    #   列 = 整合表列 + 监测地点（地图）/（手填）+ 审核原因
+    # D83：两个「地址供审核」sheet 合并为一个（「地址-供审核」），四段之间空一行，
+    #      列统一为 整合表列 + 监测地点（地图）/（手填）+ 审核原因：
+    #      ① 地址列存在空白（地市/区县/社区村居 空白）；
+    #      ② 经过最小地址区分，需要审核（浅红 区县/街道/监测地点）；
+    #      ③ 地址字段过长（社区/村居 ≥6 汉字，或展示 区县/街道 ≥6 汉字）；
+    #      ④ 地址字段过短（展示 区县/街道 ≤1 字，含空；区县“-”即东莞/中山市辖区除外）（浅红）。
+    def _audit_part(mask, reason, red=False):
+        part = integrated[mask].copy()
+        if part.empty:
+            return part.assign(审核原因=reason, _audit_red=red)
+        part['审核原因'] = reason
+        part['_audit_red'] = bool(red)
+        return part.rename(columns={'_地址1': '监测地点（地图）', '_地址2': '监测地点（手填）'})
+
     blank_mask = (integrated['地市'].map(_is_blank) | integrated['区县'].map(_is_blank)
                   | integrated['_社区'].map(_is_blank))
     addr_mask = integrated['_modified'] == True
-    blank_audit = integrated[blank_mask].copy()
-    blank_audit['审核原因'] = '地址列存在空白'
-    blank_audit = blank_audit.rename(columns={'_地址1': '监测地点（地图）', '_地址2': '监测地点（手填）'})
-    blank_audit['_audit_red'] = False
-    addr_audit = integrated[addr_mask].copy()
-    addr_audit['审核原因'] = '经过最小地址区分，需要审核'
-    addr_audit = addr_audit.rename(columns={'_地址1': '监测地点（地图）', '_地址2': '监测地点（手填）'})
-    addr_audit['_audit_red'] = True
-    parts = [blank_audit]
-    if not blank_audit.empty and not addr_audit.empty:
-        parts.append(pd.DataFrame([{c: '' for c in blank_audit.columns}]))   # 空一行分隔
-    if not addr_audit.empty:
-        parts.append(addr_audit)
-    audit = pd.concat(parts, ignore_index=True) if parts else blank_audit
+    audit_parts = [
+        _audit_part(blank_mask, '地址列存在空白'),
+        _audit_part(addr_mask, '经过最小地址区分，需要审核', red=True),
+        _audit_part(long_mask, '地址字段过长（社区/村居≥6字或区县/街道≥6字）'),
+        _audit_part(short_mask, '地址字段过短（区县/街道≤1字，含空）', red=True),
+    ]
+    seq = []
+    cols_audit = None
+    for part in audit_parts:
+        if part.empty:
+            continue
+        if cols_audit is None:
+            cols_audit = list(part.columns)
+        if seq:
+            seq.append(pd.DataFrame([{c: '' for c in cols_audit}]))   # 空一行分隔
+        seq.append(part[cols_audit])
+    audit = pd.concat(seq, ignore_index=True) if seq else audit_parts[0]
+    if '_audit_red' not in audit.columns:
+        audit['_audit_red'] = False
+    audit['_audit_red'] = audit['_audit_red'].fillna(False)
     with pd_writer(path) as writer:
         _write_sheet(writer, 'BI表', bi_show, risk_src={'BI*': '风险水平*'},
                      drop_cols=['风险水平*'], merge_cols=['地市'], center=True, font_size=C.SIZE_14)
@@ -427,11 +439,6 @@ def write_monitoring_workbook(path, bi_final, adi_final, deletions):
                      font_size=C.SIZE_XIAOSI, borders=True, header_bold=True, italic_bold_col='_flight',
                      flag_col='_nan', flag_cols=['区县', '街道', '监测地点'],
                      extra_flags=[('_similar', ['监测地点'], C.FILL_RED)])
-        _write_sheet(writer, '地址字段过长过短-供审核', len_audit,
-                     risk_src={'ADI*': 'ADI风险', 'BI*': 'BI风险'},
-                     drop_cols=['ADI风险', 'BI风险'], merge_cols=['地市'], center=True,
-                     font_size=C.SIZE_XIAOSI, borders=True, header_bold=True, flag_col='_audit_red',
-                     flag_cols=['区县', '街道', '监测地点'])
         _write_sheet(writer, '地址-供审核', audit,
                      risk_src={'ADI*': 'ADI风险', 'BI*': 'BI风险'},
                      drop_cols=['ADI风险', 'BI风险'], merge_cols=['地市'], center=True,

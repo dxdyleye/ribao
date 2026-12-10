@@ -495,6 +495,7 @@ class PipelineResult(object):
         self.flight_adi_count = 0     # 飞行监测表整合入 ADI 最终表的条数
         self.base_bi = None           # 基础数据集（BI 部分）
         self.base_adi = None          # 基础数据集（ADI 部分）
+        self.date_issues = None       # D83：日期有问题的数据（首末例时间晚于监测日期等）
         self.messy_bi = None          # 乱码处理（BI）：末例>40000且首例>40000 的记录
         self.messy_adi = None         # 乱码处理（ADI）
 
@@ -518,6 +519,62 @@ def _fill_loc_from_backup(df):
     if fill.any():
         out.loc[fill, C.COL_LOC] = backup[fill]
     return out
+
+
+_DATE_ISSUE_COLS = ['地市', '区县', '街道', C.COL_LOC, C.COL_COMMUNITY, C.COL_ADDR1, C.COL_ADDR2,
+                     C.COL_TYPE, '监测地点', C.COL_METHOD, C.COL_VALUE,
+                     C.COL_FIRST_CASE, C.COL_LAST_CASE, '监测日期', '存在问题']
+
+
+def _collect_date_issues(df, target_date):
+    """D83：检查“日期有问题”的记录（供基础数据集单独出 sheet）。
+
+    判定（任一命中即列出，问题写进“存在问题”列）：
+    1. 首例病例报告时间 **晚于** 监测日期；
+    2. 末例病例报告时间 **晚于** 监测日期；
+    3. 首例病例报告时间 **晚于** 末例病例报告时间（顺序颠倒）。
+    记录在 P1/P2/P3 之后、P5 之前采集，因此不会被后续过滤漏掉。
+    """
+    rows = []
+    if df.empty:
+        return pd.DataFrame(columns=_DATE_ISSUE_COLS)
+    for _, r in df.iterrows():
+        t = pd.to_datetime(r.get(C.COL_TIME), errors='coerce')
+        f = pd.to_datetime(r.get(C.COL_FIRST_CASE), errors='coerce')
+        l = pd.to_datetime(r.get(C.COL_LAST_CASE), errors='coerce')
+        probs = []
+        if pd.notna(t):
+            if pd.notna(f) and f > t:
+                probs.append('首例病例报告时间晚于监测日期 %d 天' % (f - t).days)
+            if pd.notna(l) and l > t:
+                probs.append('末例病例报告时间晚于监测日期 %d 天' % (l - t).days)
+        if pd.notna(f) and pd.notna(l) and f > l:
+            probs.append('首例病例报告时间晚于末例病例报告时间 %d 天' % (f - l).days)
+        if not probs:
+            continue
+        parsed = parse_location(r.get(C.COL_LOC))
+        city, dist, street = parsed if parsed else ('', '', '')
+        comm = r.get(C.COL_COMMUNITY)
+        typ = r.get(C.COL_TYPE)
+        comm_s = '' if comm is None or (isinstance(comm, float) and comm != comm) else str(comm).strip()
+        if not comm_s:
+            a = r.get(C.COL_ADDR2)
+            if not (isinstance(a, str) and a.strip()):
+                a = r.get(C.COL_ADDR1)
+            comm_s = str(a).strip() if isinstance(a, str) else 'nan'
+        rows.append({
+            '地市': city, '区县': dist, '街道': street,
+            C.COL_LOC: r.get(C.COL_LOC), C.COL_COMMUNITY: r.get(C.COL_COMMUNITY),
+            C.COL_ADDR1: r.get(C.COL_ADDR1), C.COL_ADDR2: r.get(C.COL_ADDR2),
+            C.COL_TYPE: r.get(C.COL_TYPE),
+            '监测地点': '%s（%s）' % (comm_s, typ),
+            C.COL_METHOD: r.get(C.COL_METHOD), C.COL_VALUE: r.get(C.COL_VALUE),
+            C.COL_FIRST_CASE: (f.date() if pd.notna(f) else ''),
+            C.COL_LAST_CASE: (l.date() if pd.notna(l) else ''),
+            '监测日期': (t.date() if pd.notna(t) else ''),
+            '存在问题': '；'.join(probs),
+        })
+    return pd.DataFrame(rows, columns=_DATE_ISSUE_COLS)
 
 
 def run_pipeline(source_df, target_date, exclude=None, flight_df=None):
@@ -545,6 +602,10 @@ def run_pipeline(source_df, target_date, exclude=None, flight_df=None):
     df = df[~mask_time_nan]
     dpart = dpart[~mask_time_nan]
     df = df[dpart == target_date]      # 日期不符：不记录（D2）
+
+    # D83：日期异常检查（首例/末例时间晚于监测日期、首例晚于末例）——
+    #   放在日期筛选之后、指标值/排除字段等过滤之前采集，保证此类记录一条不漏
+    date_issues = _collect_date_issues(df, target_date)
     if df.empty:
         raise ProcessingError('该日期无监测数据')
 
@@ -556,6 +617,7 @@ def run_pipeline(source_df, target_date, exclude=None, flight_df=None):
     df[C.COL_VALUE] = vals[~mask_val_nan]      # 保留原精度，不取整
     if df.empty:
         raise ProcessingError('该日期监测指标值均为空，无有效数据')
+
 
     # ---- P5 排除字段（支持多个字段，“和/或”连接；单字符串保持子串匹配。
     #      D53：对“地市-区/县/市-街道/乡/镇”与“社区/村居”两列分别匹配，任一列命中即删除） ----
@@ -755,6 +817,7 @@ def run_pipeline(source_df, target_date, exclude=None, flight_df=None):
     res.base_adi = base_adi
     res.messy_bi = messy_bi
     res.messy_adi = messy_adi
+    res.date_issues = date_issues          # D83
     res.calc_sheets = {}
     res.calc_sheets.update(bi_sheets)
     res.calc_sheets.update(adi_sheets)
