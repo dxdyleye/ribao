@@ -22,7 +22,7 @@ from mosquito.runner import process_file
 class App(object):
     def __init__(self, root):
         self.root = root
-        root.title('蚊媒监测数据处理工具')
+        root.title('蚊媒监测数据处理工具（扫尾版）')
         root.geometry('780x660')
         self.q = queue.Queue()
         self.running = False
@@ -80,20 +80,29 @@ class App(object):
         self.entry_flight.grid(row=5, column=1, sticky='we', **pad)
         ttk.Button(frm, text='浏览…', command=self.choose_flight).grid(row=5, column=2, **pad)
 
+        # 引入扫尾清零文件（D84）：两热疫情清零扫尾专项核心区蚊媒监测情况（Word）
+        ttk.Label(frm, text='引入扫尾清零文件：').grid(row=6, column=0, sticky='w', **pad)
+        self.entry_sweep = ttk.Entry(frm, width=62)
+        self.entry_sweep.grid(row=6, column=1, sticky='we', **pad)
+        ttk.Button(frm, text='浏览…', command=self.choose_sweep).grid(row=6, column=2, **pad)
+        ttk.Label(frm, text='（可选：选择“两热”疫情清零扫尾专项核心区蚊媒监测情况 Word 文件，'
+                            '提供后整合表按扫尾格式输出并与该文件合并）',
+                  foreground='gray').grid(row=7, column=1, columnspan=2, sticky='w', padx=8)
+
         # 输出目录
-        ttk.Label(frm, text='输出目录：').grid(row=6, column=0, sticky='w', **pad)
+        ttk.Label(frm, text='输出目录：').grid(row=8, column=0, sticky='w', **pad)
         self.entry_out = ttk.Entry(frm, width=62)
-        self.entry_out.grid(row=6, column=1, sticky='we', **pad)
-        ttk.Button(frm, text='选择…', command=self.choose_dir).grid(row=6, column=2, **pad)
+        self.entry_out.grid(row=8, column=1, sticky='we', **pad)
+        ttk.Button(frm, text='选择…', command=self.choose_dir).grid(row=8, column=2, **pad)
 
         # 开始按钮
         self.btn = ttk.Button(frm, text='开始处理', command=self.on_start)
-        self.btn.grid(row=7, column=1, sticky='w', **pad)
+        self.btn.grid(row=9, column=1, sticky='w', **pad)
 
         # 日志区
-        ttk.Label(frm, text='处理日志：').grid(row=8, column=0, sticky='nw', **pad)
+        ttk.Label(frm, text='处理日志：').grid(row=10, column=0, sticky='nw', **pad)
         self.txt = tk.Text(frm, height=18, state='disabled', font=('Consolas', 9))
-        self.txt.grid(row=9, column=0, columnspan=3, sticky='nsew', **pad)
+        self.txt.grid(row=11, column=0, columnspan=3, sticky='nsew', **pad)
         frm.rowconfigure(11, weight=1)
         frm.columnconfigure(1, weight=1)
 
@@ -165,6 +174,19 @@ class App(object):
                 messagebox.showwarning(
                     '路径提示',
                     '所选飞行监测表当前无法访问（可能是网盘/OneDrive 在线占位文件未下载到本地）：\n%s\n\n'
+                    '请先在资源管理器中右键该文件→“始终保留在此设备上/下载”，再重新选择。' % p)
+
+    def choose_sweep(self):
+        p = filedialog.askopenfilename(
+            title='选择扫尾清零文件（Word）',
+            filetypes=[('Word 文件', '*.docx'), ('所有文件', '*.*')])
+        if p:
+            self.entry_sweep.delete(0, 'end')
+            self.entry_sweep.insert(0, p)
+            if not os.path.isfile(p):
+                messagebox.showwarning(
+                    '路径提示',
+                    '所选扫尾清零文件当前无法访问（可能是网盘/OneDrive 在线占位文件未下载到本地）：\n%s\n\n'
                     '请先在资源管理器中右键该文件→“始终保留在此设备上/下载”，再重新选择。' % p)
 
     def choose_dir(self):
@@ -251,22 +273,31 @@ class App(object):
         if fp and not fp.lower().endswith(('.xlsx', '.xls')):
             messagebox.showerror('输入错误', '飞行监测表必须为 Excel（.xlsx/.xls）。')
             return
+        sw = self.entry_sweep.get().strip() or None
+        if sw and not os.path.isfile(sw):
+            messagebox.showerror('输入错误', '扫尾清零文件不存在。')
+            return
+        if sw and not sw.lower().endswith(('.docx', '.doc')):
+            messagebox.showerror('输入错误', '扫尾清零文件必须为 Word（.docx）。')
+            return
         self.running = True
         self.btn.configure(state='disabled')
         self.log('开始处理…')
         self.log('总库表：%s' % f)
         if fp:
             self.log('飞行监测表：%s' % fp)
+        if sw:
+            self.log('扫尾清零文件：%s' % sw)
         self.log('输出目录：%s' % out)
         self.log('目标日期：%d年%d月%d日' % (target.year, target.month, target.day))
-        threading.Thread(target=self.worker, args=(f, out, target, exclude, fp), daemon=True).start()
+        threading.Thread(target=self.worker, args=(f, out, target, exclude, fp, sw), daemon=True).start()
 
-    def worker(self, f, out, target, exclude, flight_path):
+    def worker(self, f, out, target, exclude, flight_path, sweep_path=None):
         def log(msg):
             self.q.put(('log', msg))
         try:
             paths = process_file(f, out, target.year, target.month, target.day,
-                                 exclude, flight_path, log=log)
+                                 exclude, flight_path, log=log, sweep_path=sweep_path)
             self.q.put(('done', paths))
         except ProcessingError as e:
             self.q.put(('error', '处理中止：%s' % e))

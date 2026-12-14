@@ -78,8 +78,13 @@ def _setup_page(doc, top, bottom, left, right):
 
 # ---------------- 日报（3.6） ----------------
 
-def build_section(final_df, exclude_field, excluded_cities, metric):
-    """从最终表构建 Word 章节统计（metric = 'BI' 或 'ADI'）"""
+def build_section(final_df, exclude_field, excluded_cities, metric, by_street=False,
+                  risk_by_street=None):
+    """从最终表构建 Word 章节统计（metric = 'BI' 或 'ADI'）。
+
+    by_street=True（D84，新版本）：统计口径改为**镇街**——每个镇街取其最高 BI/ADI 参与达标
+    判定与风险分级，风险清单也只列到镇街。
+    """
     df = final_df
     value_col = 'BI*' if metric == 'BI' else 'ADI'
 
@@ -105,17 +110,31 @@ def build_section(final_df, exclude_field, excluded_cities, metric):
             last_name = names[-1] + '市'
         city_list = '、'.join(names[:-1]) + '和' + last_name
 
-    total = len(df)
     # D69：区县数 = 不重复区县名数，但东莞/中山的“市辖区”不计算在内
     district_num = df.loc[df['区县'] != '市辖区', '区县'].nunique()
     street_num = df.groupby(['地市', '街道']).ngroups
     point_num = df.groupby(['街道', '监测地点']).ngroups      # 监测点=（街道+监测地点）去重
+    def _street_top(frame):
+        # 每个镇街取最高值所在行（镇街口径统计/风险清单用）
+        if frame is None or frame.empty:
+            return frame
+        try:
+            idx = frame.groupby(['地市', '区县', '街道'])[value_col].idxmax()
+            return frame.loc[idx].copy()
+        except Exception:
+            return frame
+
+    if risk_by_street is None:
+        risk_by_street = by_street
+    stat = _street_top(df) if by_street else df        # 计数口径
+    stat_risk = _street_top(df) if risk_by_street else df   # 风险清单口径
+    total = len(stat)
     if metric == 'BI':
-        ok_num = int((df[value_col] < 5).sum())
-        risk_num = int((df[value_col] >= 5).sum())
+        ok_num = int((stat[value_col] < 5).sum())
+        risk_num = int((stat[value_col] >= 5).sum())
     else:
-        ok_num = int((df[value_col] <= 2).sum())
-        risk_num = int((df[value_col] > 2).sum())
+        ok_num = int((stat[value_col] <= 2).sum())
+        risk_num = int((stat[value_col] > 2).sum())
     ok_rate = round1(ok_num * 100.0 / total) if total else 0.0
     risk_rate = round1(risk_num * 100.0 / total) if total else 0.0
 
@@ -123,20 +142,23 @@ def build_section(final_df, exclude_field, excluded_cities, metric):
     # D63：元素格式 {地市+市}{区县}{街道}{监测地点}（{BI值}，第{N}天），N=监测天数
     def element(row):
         dist = row['区县'] if row['区县'] != '市辖区' else ''
-        base = '%s市%s%s%s' % (row['地市'], dist, row['街道'], row['监测地点'])
+        if by_street or risk_by_street:        # D84：风险清单只列到镇街
+            base = '%s市%s%s' % (row['地市'], dist, row['街道'])
+        else:
+            base = '%s市%s%s%s' % (row['地市'], dist, row['街道'], row['监测地点'])
         d = row.get('_days')
         if d is not None and not (isinstance(d, float) and d != d) and str(d).strip() != '':
             return '%s（%.1f，第%d天）' % (base, round1(row[value_col]), int(round(float(d))))
         return '%s（%.1f）' % (base, round1(row[value_col]))   # 无监测天数（如飞行监测）保持原格式
 
     if metric == 'BI':
-        high = df[df[value_col] >= 20]
-        mid = df[(df[value_col] >= 10) & (df[value_col] < 20)]
-        low = df[(df[value_col] >= 5) & (df[value_col] < 10)]
+        high = stat_risk[stat_risk[value_col] >= 20]
+        mid = stat_risk[(stat_risk[value_col] >= 10) & (stat_risk[value_col] < 20)]
+        low = stat_risk[(stat_risk[value_col] >= 5) & (stat_risk[value_col] < 10)]
     else:
-        high = df[df[value_col] > 10]
-        mid = df[(df[value_col] > 5) & (df[value_col] <= 10)]
-        low = df[(df[value_col] > 2) & (df[value_col] <= 5)]
+        high = stat_risk[stat_risk[value_col] > 10]
+        mid = stat_risk[(stat_risk[value_col] > 5) & (stat_risk[value_col] <= 10)]
+        low = stat_risk[(stat_risk[value_col] > 2) & (stat_risk[value_col] <= 5)]
 
     risk_lists = {
         '高风险': [element(r) for _, r in high.sort_values(value_col, ascending=False).iterrows()],
@@ -145,7 +167,7 @@ def build_section(final_df, exclude_field, excluded_cities, metric):
     }
 
     return {
-        'metric': metric, 'city_list': city_list, 'city_num': len(cities),
+        'metric': metric, 'by_street': by_street, 'city_list': city_list, 'city_num': len(cities),
         'district_num': district_num, 'street_num': street_num, 'point_num': point_num,
         'total': total, 'ok_num': ok_num, 'risk_num': risk_num,
         'ok_rate': ok_rate, 'risk_rate': risk_rate, 'risk_lists': risk_lists,
@@ -164,11 +186,17 @@ def _write_section(doc, heading, sec, m, d):
     if sec['risk_num'] > 0:
         risk_clause = '；%d个监测点%s为低中高风险，占%.1f%%（%d/%d）' % (
             sec['risk_num'], metric, sec['risk_rate'], sec['risk_num'], sec['total'])
-    overview = ('%d月%d日，对%s共%d个地市%d个县区%d个镇街%d个村居/监测点开展了蚊媒密度应急监测。'
-                '监测结果显示：%d个监测点%s达标准要求，达标率为%.1f%%（%d/%d）%s。') % (
-        m, d, sec['city_list'], sec['city_num'], sec['district_num'], sec['street_num'],
-        sec['point_num'], sec['ok_num'], metric, sec['ok_rate'], sec['ok_num'], sec['total'],
-        risk_clause)
+    if sec.get('by_street'):
+        overview = ('%d月%d日，对%s共%d个地市%d个县区%d个镇街开展了蚊媒密度应急监测。'
+                    '监测结果显示：%d个镇街%s达标准要求，达标率为%.1f%%（%d/%d）%s。') % (
+            m, d, sec['city_list'], sec['city_num'], sec['district_num'], sec['street_num'],
+            sec['ok_num'], metric, sec['ok_rate'], sec['ok_num'], sec['total'], risk_clause)
+    else:
+        overview = ('%d月%d日，对%s共%d个地市%d个县区%d个镇街%d个村居/监测点开展了蚊媒密度监测。'
+                    '监测结果显示：%d个监测点%s达标准要求，达标率为%.1f%%（%d/%d）%s。') % (
+            m, d, sec['city_list'], sec['city_num'], sec['district_num'], sec['street_num'],
+            sec['point_num'], sec['ok_num'], metric, sec['ok_rate'], sec['ok_num'], sec['total'],
+            risk_clause)
     _add_par(doc, overview, 16, _JUSTIFY, indent_chars=2, line_pt=28)
     for level in ('高风险', '中风险', '低风险'):
         elems = sec['risk_lists'][level]
@@ -182,12 +210,12 @@ def write_daily_report(path, target_date, bi_section, adi_section):
     _setup_page(doc, 3.70, 3.50, 2.80, 2.60)
     y, m, d = target_date.year, target_date.month, target_date.day
 
-    _add_par(doc, '全省媒介伊蚊传染病相关蚊媒监测情况', 22, _CENTER, line_pt=36)
+    _add_par(doc, '全省“两热”疫情清零扫尾蚊媒监测情况', 22, _CENTER, line_pt=36)
     _add_par(doc, '', 16, line_pt=15)
     _add_par(doc, '（省疾控中心  %d年%d月%d日20:00）' % (y, m, d), 16, _CENTER, line_pt=28)
     _add_par(doc, '', 16, indent_chars=2, line_pt=28)
 
-    _write_section(doc, '一、布雷图指数（BI）调查评估。', bi_section, m, d)
-    _write_section(doc, '二、成蚊密度（ADI）快速评估。', adi_section, m, d)
+    _write_section(doc, '布雷图指数（BI）调查评估', bi_section, m, d)
+    _write_section(doc, '二、成蚊密度（ADI）调查评估', adi_section, m, d)
 
     doc.save(path)

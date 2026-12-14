@@ -115,10 +115,49 @@ def _merge_same_values(ws, col_idx):
                        end_row=max_row, end_column=col_idx)
 
 
+
+def _merge_sweep_layout(ws, table):
+    """D88：扫尾格式整合表的合并版式。
+
+    ① 表头：前两列（病种、姓名）的“个案”合并为一个单元格，命名为“个案”；
+    ② 姓名列：**同一病例**（病种+姓名+市+区县+镇街 相同）的多行，姓名单元格纵向合并
+       （如某病例同时有核心区、警戒区两行）。
+    """
+    if ws.max_row < 1:
+        return
+    # ① 表头合并
+    try:
+        ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=2)
+    except Exception:
+        pass
+    head = ws.cell(row=1, column=1)
+    head.value = '个案'
+    head.alignment = _CENTER
+    # ② 姓名列按“同一病例”合并（table 为 RAW_COLS 结构，行序与写入一致）
+    if table is None or table.empty:
+        return
+    t = table.reset_index(drop=True)
+    keys = list(zip(t['个案病种'], t['个案姓名'], t['市'], t['区县'], t['镇街']))
+    n = len(keys)
+    start = 0
+    while start < n:
+        end = start
+        while end + 1 < n and keys[end + 1] == keys[start]:
+            end += 1
+        if end > start:                      # 该病例占了多行 → 合并姓名列
+            try:
+                ws.merge_cells(start_row=start + 2, start_column=2,
+                               end_row=end + 2, end_column=2)
+            except Exception:
+                pass
+            ws.cell(row=start + 2, column=2).alignment = _CENTER
+        start = end + 1
+
+
 def _write_sheet(writer, name, df, flag_col=None, risk_cols=None, risk_src=None,
                  drop_cols=None, merge_cols=None, center=False, header_rename=None, font_size=None,
                  borders=False, header_bold=False, italic_bold_col=None, flag_cols=None,
-                 extra_flags=None):
+                 extra_flags=None, merge_cols_idx=None):
     """写入一个 Sheet。
 
     - flag_col：真值列，整行按 FILL_YELLOW/FILL_RED/FILL_LIGHT_RED 填充（计算过程表标记用）；
@@ -240,12 +279,16 @@ def _write_sheet(writer, name, df, flag_col=None, risk_cols=None, risk_src=None,
                 for c_idx in fill_cols:
                     ws.cell(row=r_idx, column=c_idx).fill = fill
 
-    # 纵向合并连续相同单元格
+    # 纵向合并连续相同单元格（按列名）
     if merge_cols:
         for col_name in merge_cols:
             col_idx = header.get(col_name)
             if col_idx:
                 _merge_same_values(ws, col_idx)
+
+    # 纵向合并连续相同单元格（按列号，D87：扫尾表“个案/病种”列）
+    for _ci in (merge_cols_idx or []):
+        _merge_same_values(ws, _ci)
 
     # 有内容的单元格（含表头）显示全部框线（细线）
     if borders:
@@ -358,7 +401,7 @@ def _append_monitor_days(frame, risk_col, days_col='_days'):
     return out
 
 
-def write_monitoring_workbook(path, bi_final, adi_final, deletions):
+def write_monitoring_workbook(path, bi_final, adi_final, deletions, sweep_table=None):
     """监测点汇总 Excel（村居一览表）：Sheet1 BI表 / Sheet2 ADI表 / Sheet3 BI+ADI整合表 /
     Sheet4 地址字段过长过短-供审核 / Sheet5 地址-供审核 / Sheet6 删除数据情况说明
 
@@ -434,11 +477,34 @@ def write_monitoring_workbook(path, bi_final, adi_final, deletions):
                      drop_cols=['风险水平*'], merge_cols=['地市'], center=True, font_size=C.SIZE_14)
         _write_sheet(writer, 'ADI表', adi_show, risk_src={'ADI*': '风险水平*'},
                      drop_cols=['风险水平*'], merge_cols=['地市'], center=True, font_size=C.SIZE_14)
-        _write_sheet(writer, 'BI+ADI整合表', integrated, risk_src={'ADI*': 'ADI风险', 'BI*': 'BI风险'},
-                     drop_cols=['ADI风险', 'BI风险'], merge_cols=['地市'], center=True,
-                     font_size=C.SIZE_XIAOSI, borders=True, header_bold=True, italic_bold_col='_flight',
-                     flag_col='_nan', flag_cols=['区县', '街道', '监测地点'],
-                     extra_flags=[('_similar', ['监测地点'], C.FILL_RED)])
+        if sweep_table is not None:
+            # D84：原「BI+ADI整合表」改为“两热”疫情清零扫尾专项格式
+            # D86：ADI/BI 着色规则同原整合表（安全 92D050 / 低 FFFF00 / 中 FFC000 / 高 FF0000，“/”按安全）
+            from .sweep import to_output
+            sweep_out = to_output(sweep_table).copy()
+
+            def _num(v):
+                try:
+                    return float(str(v).strip())
+                except (TypeError, ValueError):
+                    return None
+
+            sweep_out['ADI风险'] = sweep_out['ADI'].map(
+                lambda v: C.grade_adi(_num(v)) if _num(v) is not None else '安全')
+            sweep_out['BI风险'] = sweep_out['BI'].map(
+                lambda v: C.grade_bi(_num(v)) if _num(v) is not None else '安全')
+            _write_sheet(writer, 'BI+ADI整合表', sweep_out,
+                         risk_src={'ADI': 'ADI风险', 'BI': 'BI风险'},
+                         drop_cols=['ADI风险', 'BI风险'], center=True,
+                         font_size=C.SIZE_XIAOSI, borders=True, header_bold=True,
+                         merge_cols_idx=[1])      # D87：相同病种纵向合并
+            _merge_sweep_layout(writer.sheets['BI+ADI整合表'], sweep_table)   # D88
+        else:
+            _write_sheet(writer, 'BI+ADI整合表', integrated, risk_src={'ADI*': 'ADI风险', 'BI*': 'BI风险'},
+                         drop_cols=['ADI风险', 'BI风险'], merge_cols=['地市'], center=True,
+                         font_size=C.SIZE_XIAOSI, borders=True, header_bold=True, italic_bold_col='_flight',
+                         flag_col='_nan', flag_cols=['区县', '街道', '监测地点'],
+                         extra_flags=[('_similar', ['监测地点'], C.FILL_RED)])
         _write_sheet(writer, '地址-供审核', audit,
                      risk_src={'ADI*': 'ADI风险', 'BI*': 'BI风险'},
                      drop_cols=['ADI风险', 'BI风险'], merge_cols=['地市'], center=True,

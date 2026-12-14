@@ -62,12 +62,15 @@ def _check_input_file(input_path, label):
     raise ProcessingError('\n'.join(msg))
 
 
-def process_file(input_path, output_dir, year, month, day, exclude=None, flight_path=None, log=None):
+def process_file(input_path, output_dir, year, month, day, exclude=None, flight_path=None, log=None,
+                 sweep_path=None):
     """返回生成的输出文件完整路径列表。
 
     - **总库表为唯一必需输入**（D78）：广州市的“地市-区/县/市-街道/乡/镇”由总库最后一列
       “地市-区/县/市-街道/乡/镇2”补全，无需再单独提供广州市表；
-    - 飞行监测表（可选）。
+    - 飞行监测表（可选）；
+    - 扫尾清零文件（可选，D84）：“两热”疫情清零扫尾专项核心区蚊媒监测情况（Word），
+      提供后原「BI+ADI整合表」改为扫尾格式，并与该文件按 (市,区县,镇街) 合并（以文件为准）。
     """
     def logmsg(s):
         if log:
@@ -84,6 +87,14 @@ def process_file(input_path, output_dir, year, month, day, exclude=None, flight_
     target = date(year, month, day)
 
     flight_df = None
+    sweep_df = None
+    if sweep_path:
+        _check_input_file(sweep_path, '扫尾清零文件')
+        logmsg('正在读取扫尾清零文件…')
+        from . import sweep as sweep_mod
+        sweep_df = sweep_mod.read_sweep_docx(sweep_path)
+        logmsg('扫尾清零文件：%d 条记录' % len(sweep_df))
+
     if flight_path:
         _check_input_file(flight_path, '飞行监测表')
         logmsg('正在读取飞行监测表文件…')
@@ -96,6 +107,12 @@ def process_file(input_path, output_dir, year, month, day, exclude=None, flight_
 
     logmsg('正在预处理数据（日期筛选/空值/排除字段/距末例天数/防控区类型）…')
     res = run_pipeline(source, target, exclude, flight_df=flight_df)
+    if res.sweep_table is not None:
+        from . import sweep as sweep_mod
+        merged = sweep_mod.merge_sweep(res.sweep_table, sweep_df)
+        merged = sweep_mod.recompute_days(merged, target)   # D86：第N天按输入日期重算
+        merged = sweep_mod.filter_by_day(merged)            # D85：只取 报卡后第N天 ≤ 5
+        res.sweep_table = sweep_mod.sort_sweep(merged)
     logmsg('基础数据集 %d 条；最终BI表 %d 条；最终ADI表 %d 条'
            % (len(res.base), len(res.bi_final), len(res.adi_final)))
     if res.flight_bi_count or res.flight_adi_count:
@@ -117,8 +134,10 @@ def process_file(input_path, output_dir, year, month, day, exclude=None, flight_
 
     # 2 日报 Word（叙述版）
     logmsg('正在生成日报Word…')
-    bi_sec = word_output.build_section(res.bi_final, res.exclude_display, res.excluded_cities, 'BI')
-    adi_sec = word_output.build_section(res.adi_final, res.exclude_display, res.excluded_cities, 'ADI')
+    bi_sec = word_output.build_section(res.bi_final, res.exclude_display, res.excluded_cities, 'BI',
+                                   by_street=False, risk_by_street=True)
+    adi_sec = word_output.build_section(res.adi_final, res.exclude_display, res.excluded_cities, 'ADI',
+                                    by_street=False, risk_by_street=True)
     p = os.path.join(out_dir, C.daily_docx_name(year, month, day))
     word_output.write_daily_report(p, target, bi_sec, adi_sec)
     paths.append(p)
@@ -126,7 +145,8 @@ def process_file(input_path, output_dir, year, month, day, exclude=None, flight_
     # 3 监测点汇总 Excel（村居一览表）
     logmsg('正在生成村居一览表Excel…')
     p = os.path.join(out_dir, C.summary_xlsx_name(year, month, day))
-    excel_output.write_monitoring_workbook(p, res.bi_final, res.adi_final, res.deletions)
+    excel_output.write_monitoring_workbook(p, res.bi_final, res.adi_final, res.deletions,
+                                           sweep_table=res.sweep_table)
     paths.append(p)
 
     # 4 基础数据集 Excel（BI/ADI基础数据集 + 乱码处理）

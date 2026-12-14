@@ -15,6 +15,7 @@ from decimal import Decimal, ROUND_HALF_UP
 import pandas as pd
 
 from . import config as C
+from . import sweep as sweep_mod
 from .parser import parse_location
 
 
@@ -496,6 +497,7 @@ class PipelineResult(object):
         self.base_bi = None           # 基础数据集（BI 部分）
         self.base_adi = None          # 基础数据集（ADI 部分）
         self.date_issues = None       # D83：日期有问题的数据（首末例时间晚于监测日期等）
+        self.sweep_table = None       # D84：扫尾格式整合表（我方数据部分）
         self.messy_bi = None          # 乱码处理（BI）：末例>40000且首例>40000 的记录
         self.messy_adi = None         # 乱码处理（ADI）
 
@@ -734,6 +736,9 @@ def run_pipeline(source_df, target_date, exclude=None, flight_df=None):
 
     base = df.copy()      # P10 基础数据集
 
+    # D84：生成扫尾清零格式的整合表（我方数据部分，后续与扫尾文件合并）
+    sweep_ours = sweep_mod.build_sweep_table(base, target_date)
+
     # 基础数据集拆分（Sheet1 BI基础数据集 / Sheet2 ADI基础数据集）与乱码处理表
     base_bi = base[base[C.COL_METHOD].isin(C.BI_SSI_METHODS)][_BASE_SHEET_COLS_FULL].copy()
     base_adi = base[base[C.COL_METHOD] == C.METHOD_ADI][_BASE_SHEET_COLS_FULL].copy()
@@ -818,6 +823,7 @@ def run_pipeline(source_df, target_date, exclude=None, flight_df=None):
     res.messy_bi = messy_bi
     res.messy_adi = messy_adi
     res.date_issues = date_issues          # D83
+    res.sweep_table = sweep_ours           # D84
     res.calc_sheets = {}
     res.calc_sheets.update(bi_sheets)
     res.calc_sheets.update(adi_sheets)
