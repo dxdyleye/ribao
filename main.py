@@ -22,14 +22,18 @@ from mosquito.runner import process_file
 class App(object):
     def __init__(self, root):
         self.root = root
-        root.title('蚊媒监测数据处理工具（扫尾版）')
+        root.title('蚊媒监测数据处理工具')
         root.geometry('780x660')
         self.q = queue.Queue()
         self.running = False
 
         pad = {'padx': 8, 'pady': 4}
-        frm = ttk.Frame(root, padding=10)
-        frm.pack(fill='both', expand=True)
+        body = ttk.Frame(root, padding=10)
+        body.pack(fill='both', expand=True)
+        frm = ttk.Frame(body)                    # 左列：原输入项
+        frm.pack(side='left', fill='both', expand=True)
+        right = ttk.Frame(body)                  # 右列：病例信息输入表格（D90）
+        right.pack(side='left', fill='both', expand=True)
 
         # 总库表文件（唯一输入）
         ttk.Label(frm, text='输入总库表文件：').grid(row=0, column=0, sticky='w', **pad)
@@ -81,12 +85,11 @@ class App(object):
         ttk.Button(frm, text='浏览…', command=self.choose_flight).grid(row=5, column=2, **pad)
 
         # 引入扫尾清零文件（D84）：两热疫情清零扫尾专项核心区蚊媒监测情况（Word）
-        ttk.Label(frm, text='引入扫尾清零文件：').grid(row=6, column=0, sticky='w', **pad)
+        ttk.Label(frm, text='引入扫尾清零文件（Excel）：').grid(row=6, column=0, sticky='w', **pad)
         self.entry_sweep = ttk.Entry(frm, width=62)
         self.entry_sweep.grid(row=6, column=1, sticky='we', **pad)
         ttk.Button(frm, text='浏览…', command=self.choose_sweep).grid(row=6, column=2, **pad)
-        ttk.Label(frm, text='（可选：选择“两热”疫情清零扫尾专项核心区蚊媒监测情况 Word 文件，'
-                            '提供后整合表按扫尾格式输出并与该文件合并）',
+        ttk.Label(frm, text='（可选：如“(清零扫尾-广州)清零扫尾-广州.xlsx”）',
                   foreground='gray').grid(row=7, column=1, columnspan=2, sticky='w', padx=8)
 
         # 输出目录
@@ -100,6 +103,26 @@ class App(object):
         self.btn.grid(row=9, column=1, sticky='w', **pad)
 
         # 日志区
+        # ---- 右列：病例信息输入表格（姓名 / 住址 / 订正终审日期）----
+        ttk.Label(right, text='病例信息表（列：姓名　住址　订正终审日期）',
+                  font=('', 10, 'bold')).pack(anchor='w', padx=8, pady=(0, 2))
+        ttk.Label(right, text='每行一条，列之间用 Tab 分隔；可直接从 Excel 复制粘贴',
+                  foreground='gray').pack(anchor='w', padx=8)
+        self.txt_cases = tk.Text(right, height=14, width=62, font=('', 10))
+        self.txt_cases.pack(fill='both', expand=True, padx=8, pady=4)
+        self.txt_cases.insert('1.0', '姓名\t住址\t订正终审日期\n')
+        bar = ttk.Frame(right)
+        bar.pack(fill='x', padx=8, pady=(0, 6))
+        ttk.Button(bar, text='从剪贴板粘贴', command=self.paste_cases).pack(side='left')
+        ttk.Button(bar, text='清空', command=self.clear_cases).pack(side='left', padx=6)
+        ttk.Button(bar, text='解析预览', command=self.preview_cases).pack(side='left')
+        self.tree_cases = ttk.Treeview(right, columns=('姓名', '住址', '订正终审日期'),
+                                       show='headings', height=7)
+        for col, wdt in (('姓名', 80), ('住址', 300), ('订正终审日期', 130)):
+            self.tree_cases.heading(col, text=col)
+            self.tree_cases.column(col, width=wdt, anchor='w')
+        self.tree_cases.pack(fill='both', expand=True, padx=8, pady=(0, 4))
+
         ttk.Label(frm, text='处理日志：').grid(row=10, column=0, sticky='nw', **pad)
         self.txt = tk.Text(frm, height=18, state='disabled', font=('Consolas', 9))
         self.txt.grid(row=11, column=0, columnspan=3, sticky='nsew', **pad)
@@ -178,8 +201,8 @@ class App(object):
 
     def choose_sweep(self):
         p = filedialog.askopenfilename(
-            title='选择扫尾清零文件（Word）',
-            filetypes=[('Word 文件', '*.docx'), ('所有文件', '*.*')])
+            title='选择扫尾清零 Excel 文件',
+            filetypes=[('Excel 文件', '*.xlsx *.xls'), ('所有文件', '*.*')])
         if p:
             self.entry_sweep.delete(0, 'end')
             self.entry_sweep.insert(0, p)
@@ -188,6 +211,34 @@ class App(object):
                     '路径提示',
                     '所选扫尾清零文件当前无法访问（可能是网盘/OneDrive 在线占位文件未下载到本地）：\n%s\n\n'
                     '请先在资源管理器中右键该文件→“始终保留在此设备上/下载”，再重新选择。' % p)
+
+    def paste_cases(self):
+        try:
+            data = self.root.clipboard_get()
+        except Exception:
+            messagebox.showinfo('提示', '剪贴板为空或无法读取。')
+            return
+        cur = self.txt_cases.get('1.0', 'end').strip()
+        if cur and cur.splitlines()[0].startswith('姓名'):
+            cur = '\n'.join(cur.splitlines()[1:])
+        self.txt_cases.delete('1.0', 'end')
+        self.txt_cases.insert('1.0', (cur + '\n' if cur else '') + data.strip() + '\n')
+        self.preview_cases()
+
+    def clear_cases(self):
+        self.txt_cases.delete('1.0', 'end')
+        for i in self.tree_cases.get_children():
+            self.tree_cases.delete(i)
+
+    def preview_cases(self):
+        for i in self.tree_cases.get_children():
+            self.tree_cases.delete(i)
+        from mosquito.qingling import parse_cases
+        df = parse_cases(self.txt_cases.get('1.0', 'end'))
+        for _, r in df.iterrows():
+            self.tree_cases.insert('', 'end',
+                                   values=(r['姓名'], r['住址'], r['订正终审日期']))
+        self.log('病例信息表：解析到 %d 条' % len(df))
 
     def choose_dir(self):
         p = filedialog.askdirectory(title='选择输出目录')
@@ -277,8 +328,8 @@ class App(object):
         if sw and not os.path.isfile(sw):
             messagebox.showerror('输入错误', '扫尾清零文件不存在。')
             return
-        if sw and not sw.lower().endswith(('.docx', '.doc')):
-            messagebox.showerror('输入错误', '扫尾清零文件必须为 Word（.docx）。')
+        if sw and not sw.lower().endswith(('.xlsx', '.xls')):
+            messagebox.showerror('输入错误', '扫尾清零文件必须为 Excel（.xlsx/.xls）。')
             return
         self.running = True
         self.btn.configure(state='disabled')
@@ -290,14 +341,16 @@ class App(object):
             self.log('扫尾清零文件：%s' % sw)
         self.log('输出目录：%s' % out)
         self.log('目标日期：%d年%d月%d日' % (target.year, target.month, target.day))
-        threading.Thread(target=self.worker, args=(f, out, target, exclude, fp, sw), daemon=True).start()
+        cases_text = self.txt_cases.get('1.0', 'end')
+        threading.Thread(target=self.worker, args=(f, out, target, exclude, fp, sw, cases_text), daemon=True).start()
 
-    def worker(self, f, out, target, exclude, flight_path, sweep_path=None):
+    def worker(self, f, out, target, exclude, flight_path, sweep_path=None, cases_text=None):
         def log(msg):
             self.q.put(('log', msg))
         try:
             paths = process_file(f, out, target.year, target.month, target.day,
-                                 exclude, flight_path, log=log, sweep_path=sweep_path)
+                                 exclude, flight_path, log=log, sweep_path=sweep_path,
+                                 cases_text=cases_text)
             self.q.put(('done', paths))
         except ProcessingError as e:
             self.q.put(('error', '处理中止：%s' % e))

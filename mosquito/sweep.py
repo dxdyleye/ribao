@@ -34,6 +34,8 @@ RAW_COLS = ['个案病种', '个案姓名', '感染地类别', '市', '区县', 
 OUT_COLS = ['个案', '个案', '感染地类别', '市', '区县', '镇街', '监测区域',
             '报卡日期', '报卡后第N天', 'ADI', 'BI',
             '灭蚊烟片发放率（%）', '灭蚊烟片点燃率（%）']
+# 隐藏列（不进 Excel，供统计 Word 用：社区/村居、区县全称）
+HL_COLS = ['_社区', '_区县全']
 _NA = ('', '/', '-', 'nan', 'NaN', 'None')
 MAX_DAY = 5                                       # 只统计 报卡后第N天 ≤ 5
 DISEASE_ORDER = {'基孔肯雅热': 0, '登革热': 1}      # 病种排序：基孔肯雅热 → 登革热 → 其他
@@ -75,21 +77,26 @@ def infect_category(v):
 
 
 def disp_district(v):
-    """区县显示/归一口径：去末尾 市/县/区；“市辖区”“-”“/”“空” → “/”（东莞/中山）。"""
+    """区县显示口径：去末尾 市/县/区；**东莞/中山“市辖区”（含 -、/、空）→ “-”**（D91）。"""
     s = _s(v)
     if s in _NA or s == '市辖区':
-        return '/'
+        return '-'
     s = s.rstrip('市县区')
-    return s if s else '/'
+    return s if s else '-'
+
+
+def match_district(v):
+    """匹配用区县键：'-'、'/'、'市辖区'、空 统一为空串（东莞/中山只按 市+镇街 匹配）。"""
+    d = disp_district(v)
+    return '' if d == '-' else d
 
 
 def norm_key(city, district, street):
-    """(市, 区县, 镇街) 归一键：市去“市”；区县用显示口径（“/”视为空，东莞/中山只用市+镇街匹配）。"""
+    """(市, 区县, 镇街) 归一键：市去“市”；东莞/中山的区县视为空（只按市+镇街匹配）。"""
     c = _s(city)
     if c.endswith('市'):
         c = c[:-1]
-    d = disp_district(district)
-    return (c, '' if d == '/' else d, _s(street))
+    return (c, match_district(district), _s(street))
 
 
 def _fmt_md(d):
@@ -174,11 +181,26 @@ def read_sweep_docx(path):
     return pd.DataFrame(data, columns=RAW_COLS)
 
 
+def drop_late_filled(df, target_date, col='填报时间'):
+    """D92：只保留“填报时间”不晚于输入日期当天 24:00 的记录。
+
+    总库是滚动导出，事后补录（如次日补填的 12/15 数据）的记录会串进历史日期；
+    官方当日的《清零扫尾蚊媒密度监测情况》用的是当天已有的数据，故按填报时间过滤。
+    填报时间为空/无法解析的记录一律保留。
+    """
+    if df is None or df.empty or col not in df.columns:
+        return df
+    t = pd.to_datetime(df[col], errors='coerce')
+    cut = pd.Timestamp(target_date) + pd.Timedelta(days=1)
+    keep = t.isna() | (t < cut)
+    return df[keep].reset_index(drop=True)
+
+
 def build_sweep_table(base, target_date):
     """由基础数据集生成扫尾格式整合表（我方数据部分），列 = RAW_COLS。"""
     if base is None or base.empty or C.COL_CASE_NAME not in base.columns:
-        return pd.DataFrame(columns=RAW_COLS)
-    df = base.copy()
+        return pd.DataFrame(columns=RAW_COLS + HL_COLS)
+    df = drop_late_filled(base.copy(), target_date)
     tgt = pd.Timestamp(target_date)
     method = df[C.COL_METHOD].astype(str)
     val = pd.to_numeric(df[C.COL_VALUE], errors='coerce')
@@ -187,13 +209,17 @@ def build_sweep_table(base, target_date):
     disease = df[C.COL_DISEASE].astype(str) if C.COL_DISEASE in df.columns else None
     infect = df['输入/本地疫情'].astype(str) if '输入/本地疫情' in df.columns else None
 
-    area_keys = []
+    area_keys, comms, draws = [], [], []
     for i in range(len(df)):
         k = norm_key(df['地市'].iat[i], df['区县'].iat[i], df['街道'].iat[i])
         area_keys.append(k + (_s(df[C.COL_TYPE].iat[i]),))     # (市,区县,镇街,监测区域)
+        comms.append(_s(df[C.COL_COMMUNITY].iat[i]))
+        draws.append(_s(df['区县'].iat[i]))
 
-    # 各 (镇街, 监测区域) 的 ADI / BI 最高值（SSI 按 1:2 换算计入 BI）
-    adi_max, bi_max = {}, {}
+    # 各 (镇街, 监测区域) 的 ADI / BI 最高值。
+    # BI 取值口径（D92，与主流程 _bi_ssi_pipeline 一致）：有同键 BI 行时取 BI 最大值，
+    # 同键 SSI×2 < 5 忽略、≥ 5 才与原 BI 取大者；无同键 BI 行时用 SSI×2 换算值。
+    adi_max, bi_max, ssi_max = {}, {}, {}
     for i, ak in enumerate(area_keys):
         v = val.iat[i]
         if pd.isna(v):
@@ -201,11 +227,18 @@ def build_sweep_table(base, target_date):
         m = method.iat[i]
         if m == C.METHOD_ADI:
             adi_max[ak] = max(adi_max.get(ak, float('-inf')), float(v))
-        elif m in C.BI_SSI_METHODS:
-            x = float(v) * 2 if m == C.METHOD_SSI else float(v)
-            bi_max[ak] = max(bi_max.get(ak, float('-inf')), x)
+        elif m == C.METHOD_SSI:
+            ssi_max[ak] = max(ssi_max.get(ak, float('-inf')), float(v) * 2)
+        elif m == C.METHOD_BI:
+            bi_max[ak] = max(bi_max.get(ak, float('-inf')), float(v))
+    for ak, s in ssi_max.items():
+        if ak in bi_max:
+            if s >= 5:
+                bi_max[ak] = max(bi_max[ak], s)
+        else:
+            bi_max[ak] = s
 
-    order, dates, cats = [], {}, {}
+    order, dates, cats, comm_of, draw_of = [], {}, {}, {}, {}
     for i, ak in enumerate(area_keys):
         dn = _s(disease.iat[i]) if disease is not None else ''
         nm = _s(df[C.COL_CASE_NAME].iat[i])
@@ -214,6 +247,8 @@ def build_sweep_table(base, target_date):
             dates[g] = []
             order.append(g)
             cats[g] = ''
+            comm_of[g] = comms[i]
+            draw_of[g] = draws[i]
         dates[g].append((last.iat[i], first.iat[i]))
         if not cats[g] and infect is not None:
             c = infect_category(infect.iat[i])
@@ -231,15 +266,16 @@ def build_sweep_table(base, target_date):
         adi, bi = adi_max.get(g[:4]), bi_max.get(g[:4])
         rows.append({
             '个案病种': g[4], '个案姓名': mask_case_name(g[5]),
-            '感染地类别': cats[g] or '/',
-            '市': g[0], '区县': g[1] if g[1] else '/', '镇街': g[2],
+            '感染地类别': cats[g] or '本地',
+            '市': g[0], '区县': g[1] if g[1] else '-', '镇街': g[2],
             '监测区域': g[3],
             '报卡日期': md, '报卡后第N天': n_day,
             'ADI': round(adi, 1) if adi is not None else '/',
             'BI': round(bi, 1) if bi is not None else '/',
             '灭蚊烟片发放率（%）': '/', '灭蚊烟片点燃率（%）': '/',
+            '_社区': comm_of.get(g, ''), '_区县全': draw_of.get(g, ''),
         })
-    return pd.DataFrame(rows, columns=RAW_COLS)
+    return pd.DataFrame(rows, columns=RAW_COLS + HL_COLS)
 
 
 def merge_sweep(ours, sweep_df):
@@ -266,6 +302,65 @@ def merge_sweep(ours, sweep_df):
                 if k in cat_map:
                     sw['感染地类别'].iat[i] = cat_map[k]
     return pd.concat([out, sw[RAW_COLS]], ignore_index=True)
+
+
+def merge_final(report, total):
+    """D90：合并「报卡信息表」与「总库表」——同一病例（病种+姓名+市+区县+镇街+监测区域）
+    以**报卡信息为准**（报卡表的行取代总库表的同键行）。"""
+    cols = RAW_COLS + HL_COLS
+    if report is None or report.empty:
+        rep = pd.DataFrame(columns=cols)
+    else:
+        rep = report.copy()
+    if total is None or total.empty:
+        tot = pd.DataFrame(columns=cols)
+    else:
+        tot = total.copy()
+    for df in (rep, tot):
+        for c in cols:
+            if c not in df.columns:
+                df[c] = ''
+
+    def _key(r):
+        return (_s(r['个案病种']), _s(r['个案姓名']), _s(r['市']), _s(r['区县']),
+                _s(r['镇街']), _s(r['监测区域']))
+
+    def _surname(name):
+        """姓名首字（姓）；脱敏名如“梁*伟”“梁*某”的姓都是首字。"""
+        s = _s(name)
+        return s[0] if s else ''
+
+    # 报卡表同一病例（病种+姓名+市+区县+镇街）的报卡日期/第N天，覆盖总库表同病例的所有行
+    # （报卡日期以病例信息表的“订正终审日期”为准，总库表的首例/末例时间不覆盖它，D92）
+    day_map = {}
+    for _, r in rep.iterrows():
+        k = _key(r)[:5]
+        day_map.setdefault(k, (_s(r['报卡日期']), r['报卡后第N天']))
+        day_map.setdefault((k[0], mask_case_name(k[1])) + k[2:],
+                           (_s(r['报卡日期']), r['报卡后第N天']))
+
+    keep = []
+    rep_keys = {_key(r) for _, r in rep.iterrows()}
+    # 总库源数据的姓名常已脱敏（如“梁嘉某”），与报卡表“梁*伟”同人不同写法 →
+    # 再按 (病种, 姓, 市, 区县, 镇街, 监测区域) 判为同一病例（D92），以报卡表为准
+    rep_sk = {(_key(r)[0], _surname(r['个案姓名'])) + _key(r)[2:] for _, r in rep.iterrows()}
+    for _, r in tot.iterrows():
+        k = _key(r)
+        if k in rep_keys:
+            continue
+        # 姓名列可能因源数据本身已脱敏（如“曹某荣”→“曹*荣”）而与报卡表一致，故按 mask 后比较
+        alt = (k[0], mask_case_name(r['个案姓名']), k[2], k[3], k[4], k[5])
+        if alt in rep_keys:
+            continue
+        if (k[0], _surname(r['个案姓名'])) + k[2:] in rep_sk:
+            continue
+        hit = day_map.get(k[:5]) or day_map.get(alt[:5])
+        if hit and hit[0]:
+            r = r.copy()
+            r['报卡日期'], r['报卡后第N天'] = hit[0], hit[1]
+        keep.append(r)
+    out = pd.concat([rep[cols], pd.DataFrame(keep, columns=cols)], ignore_index=True)
+    return out
 
 
 def recompute_days(table, target_date):
@@ -311,7 +406,7 @@ def sort_sweep(table):
     t['_a'] = t['监测区域'].map(lambda v: {'核心区': 0, '警戒区': 1}.get(_s(v), 2))
     t = t.sort_values(['_dis', '_day', '_c', '_d', '_s', '_n', '_a'], kind='stable') \
          .drop(columns=['_dis', '_day', '_c', '_d', '_s', '_n', '_a']).reset_index(drop=True)
-    return t[RAW_COLS]
+    return t[RAW_COLS + HL_COLS]
 
 
 def to_output(table):

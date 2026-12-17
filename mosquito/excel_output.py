@@ -401,7 +401,8 @@ def _append_monitor_days(frame, risk_col, days_col='_days'):
     return out
 
 
-def write_monitoring_workbook(path, bi_final, adi_final, deletions, sweep_table=None):
+def write_monitoring_workbook(path, bi_final, adi_final, deletions, sweep_final=None,
+                              sweep_report=None, sweep_total=None, situation=None):
     """监测点汇总 Excel（村居一览表）：Sheet1 BI表 / Sheet2 ADI表 / Sheet3 BI+ADI整合表 /
     Sheet4 地址字段过长过短-供审核 / Sheet5 地址-供审核 / Sheet6 删除数据情况说明
 
@@ -473,15 +474,14 @@ def write_monitoring_workbook(path, bi_final, adi_final, deletions, sweep_table=
         audit['_audit_red'] = False
     audit['_audit_red'] = audit['_audit_red'].fillna(False)
     with pd_writer(path) as writer:
-        _write_sheet(writer, 'BI表', bi_show, risk_src={'BI*': '风险水平*'},
-                     drop_cols=['风险水平*'], merge_cols=['地市'], center=True, font_size=C.SIZE_14)
-        _write_sheet(writer, 'ADI表', adi_show, risk_src={'ADI*': '风险水平*'},
-                     drop_cols=['风险水平*'], merge_cols=['地市'], center=True, font_size=C.SIZE_14)
-        if sweep_table is not None:
-            # D84：原「BI+ADI整合表」改为“两热”疫情清零扫尾专项格式
-            # D86：ADI/BI 着色规则同原整合表（安全 92D050 / 低 FFFF00 / 中 FFC000 / 高 FF0000，“/”按安全）
-            from .sweep import to_output
-            sweep_out = to_output(sweep_table).copy()
+        if sweep_final is None:
+            _write_sheet(writer, 'BI表', bi_show, risk_src={'BI*': '风险水平*'},
+                         drop_cols=['风险水平*'], merge_cols=['地市'], center=True, font_size=C.SIZE_14)
+            _write_sheet(writer, 'ADI表', adi_show, risk_src={'ADI*': '风险水平*'},
+                         drop_cols=['风险水平*'], merge_cols=['地市'], center=True, font_size=C.SIZE_14)
+        if sweep_final is not None:
+            # D90：整合表按扫尾格式输出（三张表 + 情况说明）
+            from .sweep import to_output, RAW_COLS, HL_COLS
 
             def _num(v):
                 try:
@@ -489,16 +489,37 @@ def write_monitoring_workbook(path, bi_final, adi_final, deletions, sweep_table=
                 except (TypeError, ValueError):
                     return None
 
-            sweep_out['ADI风险'] = sweep_out['ADI'].map(
-                lambda v: C.grade_adi(_num(v)) if _num(v) is not None else '安全')
-            sweep_out['BI风险'] = sweep_out['BI'].map(
-                lambda v: C.grade_bi(_num(v)) if _num(v) is not None else '安全')
-            _write_sheet(writer, 'BI+ADI整合表', sweep_out,
-                         risk_src={'ADI': 'ADI风险', 'BI': 'BI风险'},
-                         drop_cols=['ADI风险', 'BI风险'], center=True,
-                         font_size=C.SIZE_XIAOSI, borders=True, header_bold=True,
-                         merge_cols_idx=[1])      # D87：相同病种纵向合并
-            _merge_sweep_layout(writer.sheets['BI+ADI整合表'], sweep_table)   # D88
+            def _write_sweep(name, table, layout=False):
+                if table is None:
+                    table = pd.DataFrame(columns=RAW_COLS + HL_COLS)
+                out = to_output(table).copy()
+                out['ADI风险'] = out['ADI'].map(
+                    lambda v: C.grade_adi(_num(v)) if _num(v) is not None else '安全')
+                out['BI风险'] = out['BI'].map(
+                    lambda v: C.grade_bi(_num(v)) if _num(v) is not None else '安全')
+                _write_sheet(writer, name, out,
+                             risk_src={'ADI': 'ADI风险', 'BI': 'BI风险'},
+                             drop_cols=['ADI风险', 'BI风险'], center=True,
+                             font_size=C.SIZE_XIAOSI, borders=True, header_bold=True,
+                             merge_cols_idx=[1])
+                ws = writer.sheets[name]
+                hdr = {ws.cell(row=1, column=c).value: c
+                       for c in range(1, (ws.max_column or 1) + 1)}
+                for cn in ('ADI', 'BI'):           # 数值一律一位小数（0.0/1.0/0.4…）
+                    if cn in hdr:
+                        for rr in range(2, (ws.max_row or 1) + 1):
+                            cell = ws.cell(row=rr, column=hdr[cn])
+                            if isinstance(cell.value, (int, float)):
+                                cell.number_format = '0.0'
+                if layout and not table.empty:
+                    _merge_sweep_layout(ws, table)
+
+            _write_sweep('BI+ADI整合表', sweep_final, layout=True)
+            _write_sweep('BI+ADI整合表-报卡信息', sweep_report)
+            _write_sweep('BI+ADI整合表-总库', sweep_total)
+            sit = situation if situation is not None else pd.DataFrame(
+                columns=['姓名', '住址', '订正终审日期', '说明'])
+            _write_sheet(writer, '情况说明', sit, center=False, font_size=C.SIZE_14)
         else:
             _write_sheet(writer, 'BI+ADI整合表', integrated, risk_src={'ADI*': 'ADI风险', 'BI*': 'BI风险'},
                          drop_cols=['ADI风险', 'BI风险'], merge_cols=['地市'], center=True,

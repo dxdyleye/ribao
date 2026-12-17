@@ -63,14 +63,16 @@ def _check_input_file(input_path, label):
 
 
 def process_file(input_path, output_dir, year, month, day, exclude=None, flight_path=None, log=None,
-                 sweep_path=None):
+                 sweep_path=None, cases_text=None):
     """返回生成的输出文件完整路径列表。
 
     - **总库表为唯一必需输入**（D78）：广州市的“地市-区/县/市-街道/乡/镇”由总库最后一列
       “地市-区/县/市-街道/乡/镇2”补全，无需再单独提供广州市表；
     - 飞行监测表（可选）；
-    - 扫尾清零文件（可选，D84）：“两热”疫情清零扫尾专项核心区蚊媒监测情况（Word），
-      提供后原「BI+ADI整合表」改为扫尾格式，并与该文件按 (市,区县,镇街) 合并（以文件为准）。
+    - 扫尾清零 Excel（可选，D90）：如“(清零扫尾-广州)清零扫尾-广州.xlsx”；
+    - 病例信息表（可选，D90）：GUI 右侧输入的“姓名 / 住址 / 订正终审日期”多行文本；
+      二者提供后，输出「BI+ADI整合表-报卡信息」「BI+ADI整合表-总库」与合并后的「BI+ADI整合表」，
+      未匹配到的病例写入「情况说明」sheet。
     """
     def logmsg(s):
         if log:
@@ -88,12 +90,13 @@ def process_file(input_path, output_dir, year, month, day, exclude=None, flight_
 
     flight_df = None
     sweep_df = None
+    ql_df = None
     if sweep_path:
-        _check_input_file(sweep_path, '扫尾清零文件')
-        logmsg('正在读取扫尾清零文件…')
-        from . import sweep as sweep_mod
-        sweep_df = sweep_mod.read_sweep_docx(sweep_path)
-        logmsg('扫尾清零文件：%d 条记录' % len(sweep_df))
+        _check_input_file(sweep_path, '扫尾清零 Excel')
+        logmsg('正在读取扫尾清零 Excel…')
+        from . import qingling as ql_mod
+        ql_df = ql_mod.read_qingling_excel(sweep_path)
+        logmsg('扫尾清零 Excel：%d 条记录' % len(ql_df))
 
     if flight_path:
         _check_input_file(flight_path, '飞行监测表')
@@ -107,12 +110,23 @@ def process_file(input_path, output_dir, year, month, day, exclude=None, flight_
 
     logmsg('正在预处理数据（日期筛选/空值/排除字段/距末例天数/防控区类型）…')
     res = run_pipeline(source, target, exclude, flight_df=flight_df)
-    if res.sweep_table is not None:
+    sweep_final = sweep_report = sweep_total = situation = None
+    if ql_df is not None or (cases_text or '').strip():
         from . import sweep as sweep_mod
-        merged = sweep_mod.merge_sweep(res.sweep_table, sweep_df)
-        merged = sweep_mod.recompute_days(merged, target)   # D86：第N天按输入日期重算
-        merged = sweep_mod.filter_by_day(merged)            # D85：只取 报卡后第N天 ≤ 5
-        res.sweep_table = sweep_mod.sort_sweep(merged)
+        from . import qingling as ql_mod
+        total = res.sweep_table if res.sweep_table is not None else pd.DataFrame()
+        total = sweep_mod.filter_by_day(total)          # 总库表：报卡后第N天 ≤ 5
+        cases = ql_mod.parse_cases(cases_text or '')
+        logmsg('病例信息表：%d 条' % len(cases))
+        report, situation = ql_mod.build_case_report(cases, ql_df, res.base, target,
+                                                     sweep_mod.mask_case_name)
+        report = sweep_mod.filter_by_day(report)        # 报卡信息同样只取第N天 ≤ 5
+        final = sweep_mod.merge_final(report, total)    # 冲突以报卡信息为准
+        sweep_report = sweep_mod.sort_sweep(report)
+        sweep_total = sweep_mod.sort_sweep(total)
+        sweep_final = sweep_mod.sort_sweep(final)
+        logmsg('报卡信息表 %d 行；总库表 %d 行；合并后 %d 行；未匹配 %d 条'
+               % (len(sweep_report), len(sweep_total), len(sweep_final), len(situation)))
     logmsg('基础数据集 %d 条；最终BI表 %d 条；最终ADI表 %d 条'
            % (len(res.base), len(res.bi_final), len(res.adi_final)))
     if res.flight_bi_count or res.flight_adi_count:
@@ -134,10 +148,15 @@ def process_file(input_path, output_dir, year, month, day, exclude=None, flight_
 
     # 2 日报 Word（叙述版）
     logmsg('正在生成日报Word…')
-    bi_sec = word_output.build_section(res.bi_final, res.exclude_display, res.excluded_cities, 'BI',
-                                   by_street=False, risk_by_street=True)
-    adi_sec = word_output.build_section(res.adi_final, res.exclude_display, res.excluded_cities, 'ADI',
-                                    by_street=False, risk_by_street=True)
+    if sweep_final is not None:
+        bi_w, adi_w = word_output.frames_from_sweep(sweep_final)
+        bi_sec = word_output.build_section(bi_w, res.exclude_display, res.excluded_cities, 'BI')
+        adi_sec = word_output.build_section(adi_w, res.exclude_display, res.excluded_cities, 'ADI')
+    else:
+        bi_sec = word_output.build_section(res.bi_final, res.exclude_display, res.excluded_cities, 'BI',
+                                           by_street=False, risk_by_street=True)
+        adi_sec = word_output.build_section(res.adi_final, res.exclude_display, res.excluded_cities, 'ADI',
+                                            by_street=False, risk_by_street=True)
     p = os.path.join(out_dir, C.daily_docx_name(year, month, day))
     word_output.write_daily_report(p, target, bi_sec, adi_sec)
     paths.append(p)
@@ -146,7 +165,8 @@ def process_file(input_path, output_dir, year, month, day, exclude=None, flight_
     logmsg('正在生成村居一览表Excel…')
     p = os.path.join(out_dir, C.summary_xlsx_name(year, month, day))
     excel_output.write_monitoring_workbook(p, res.bi_final, res.adi_final, res.deletions,
-                                           sweep_table=res.sweep_table)
+                                           sweep_final=sweep_final, sweep_report=sweep_report,
+                                           sweep_total=sweep_total, situation=situation)
     paths.append(p)
 
     # 4 基础数据集 Excel（BI/ADI基础数据集 + 乱码处理）

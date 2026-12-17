@@ -4,6 +4,7 @@
 排版按示例文档实测；字体：中文统一 仿宋_GB2312，英文 Times New Roman。
 （原“一览表 Word”输出已按需求取消，仅保留日报。）
 """
+import pandas as pd
 from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml.ns import qn
@@ -77,6 +78,31 @@ def _setup_page(doc, top, bottom, left, right):
 
 
 # ---------------- 日报（3.6） ----------------
+
+def frames_from_sweep(final):
+    """D90：由扫尾格式最终表构造统计 Word 用的 BI / ADI 数据帧。
+
+    - 地市/街道 ← 市/镇街；区县 ← 源数据的区县全称（如“白云区”，东莞/中山为“市辖区”）；
+    - 监测地点 = 社区/村居 + （监测区域）；
+    - _days = 报卡后第N天（风险元素的“第N天”与“报卡后第N天”一致，D90）。
+    """
+    def _mk(metric, value_col, out_col):
+        if final is None or final.empty:
+            return pd.DataFrame(columns=['地市', '区县', '街道', '监测地点', out_col, '_days'])
+        df = final[final[value_col].astype(str).str.strip() != '/'].copy()
+        if df.empty:
+            return pd.DataFrame(columns=['地市', '区县', '街道', '监测地点', out_col, '_days'])
+        out = pd.DataFrame({
+            '地市': df['市'].astype(str),
+            '区县': df['_区县全'].astype(str).replace({'': '市辖区', 'nan': '市辖区'}),
+            '街道': df['镇街'].astype(str),
+            '监测地点': [('%s（%s）' % (c if str(c).strip() else 'nan', a))
+                        for c, a in zip(df['_社区'], df['监测区域'])],
+            out_col: pd.to_numeric(df[value_col], errors='coerce'),
+            '_days': pd.to_numeric(df['报卡后第N天'], errors='coerce'),
+        })
+        return out
+    return _mk('BI', 'BI', 'BI*'), _mk('ADI', 'ADI', 'ADI')
 
 def build_section(final_df, exclude_field, excluded_cities, metric, by_street=False,
                   risk_by_street=None):
@@ -187,12 +213,12 @@ def _write_section(doc, heading, sec, m, d):
         risk_clause = '；%d个监测点%s为低中高风险，占%.1f%%（%d/%d）' % (
             sec['risk_num'], metric, sec['risk_rate'], sec['risk_num'], sec['total'])
     if sec.get('by_street'):
-        overview = ('%d月%d日，对%s共%d个地市%d个县区%d个镇街开展了蚊媒密度应急监测。'
+        overview = ('%d月%d日，对%s共%d个地市%d个区县%d个镇街开展了蚊媒密度应急监测。'
                     '监测结果显示：%d个镇街%s达标准要求，达标率为%.1f%%（%d/%d）%s。') % (
             m, d, sec['city_list'], sec['city_num'], sec['district_num'], sec['street_num'],
             sec['ok_num'], metric, sec['ok_rate'], sec['ok_num'], sec['total'], risk_clause)
     else:
-        overview = ('%d月%d日，对%s共%d个地市%d个县区%d个镇街%d个村居/监测点开展了蚊媒密度监测。'
+        overview = ('%d月%d日，对%s共%d个地市%d个区县%d个镇街%d个村居/监测点开展了蚊媒密度应急监测。'
                     '监测结果显示：%d个监测点%s达标准要求，达标率为%.1f%%（%d/%d）%s。') % (
             m, d, sec['city_list'], sec['city_num'], sec['district_num'], sec['street_num'],
             sec['point_num'], sec['ok_num'], metric, sec['ok_rate'], sec['ok_num'], sec['total'],
