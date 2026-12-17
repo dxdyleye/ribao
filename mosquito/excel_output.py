@@ -117,14 +117,20 @@ def _merge_same_values(ws, col_idx):
 
 
 def _merge_sweep_layout(ws, table):
-    """D88：扫尾格式整合表的合并版式。
+    """D88/D95：扫尾格式整合表的合并版式。
 
     ① 表头：前两列（病种、姓名）的“个案”合并为一个单元格，命名为“个案”；
-    ② 姓名列：**同一病例**（病种+姓名+市+区县+镇街 相同）的多行，姓名单元格纵向合并
-       （如某病例同时有核心区、警戒区两行）。
+    ② **同一病例**（病种+姓名+市+区县+镇街 相同）的多行（如核心区、警戒区两行），
+       把“姓名”“市”“区县”“镇街”单元格各自纵向合并成一格（D95）。
     """
     if ws.max_row < 1:
         return
+    # 先记录各列位置（表头合并会覆盖第 1、2 列，故在合并前取）
+    hdr = {}
+    for c in range(1, (ws.max_column or 1) + 1):
+        v = ws.cell(row=1, column=c).value
+        if v is not None and str(v).strip() not in hdr:
+            hdr[str(v).strip()] = c
     # ① 表头合并
     try:
         ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=2)
@@ -133,24 +139,27 @@ def _merge_sweep_layout(ws, table):
     head = ws.cell(row=1, column=1)
     head.value = '个案'
     head.alignment = _CENTER
-    # ② 姓名列按“同一病例”合并（table 为 RAW_COLS 结构，行序与写入一致）
+    # ② 同一病例的多行：姓名 / 市 / 区县 / 镇街 纵向合并（table 为 RAW_COLS 结构，行序与写入一致）
     if table is None or table.empty:
         return
     t = table.reset_index(drop=True)
     keys = list(zip(t['个案病种'], t['个案姓名'], t['市'], t['区县'], t['镇街']))
+    merge_names = ['市', '区县', '镇街']
+    merge_cols = [2] + [hdr[nm] for nm in merge_names if nm in hdr]     # 2 = 姓名列
     n = len(keys)
     start = 0
     while start < n:
         end = start
         while end + 1 < n and keys[end + 1] == keys[start]:
             end += 1
-        if end > start:                      # 该病例占了多行 → 合并姓名列
-            try:
-                ws.merge_cells(start_row=start + 2, start_column=2,
-                               end_row=end + 2, end_column=2)
-            except Exception:
-                pass
-            ws.cell(row=start + 2, column=2).alignment = _CENTER
+        if end > start:                      # 该病例占了多行 → 纵向合并上述各列
+            for col in merge_cols:
+                try:
+                    ws.merge_cells(start_row=start + 2, start_column=col,
+                                   end_row=end + 2, end_column=col)
+                except Exception:
+                    pass
+                ws.cell(row=start + 2, column=col).alignment = _CENTER
         start = end + 1
 
 
@@ -505,7 +514,8 @@ def write_monitoring_workbook(path, bi_final, adi_final, deletions, sweep_final=
                 ws = writer.sheets[name]
                 hdr = {ws.cell(row=1, column=c).value: c
                        for c in range(1, (ws.max_column or 1) + 1)}
-                for cn in ('ADI', 'BI'):           # 数值一律一位小数（0.0/1.0/0.4…）
+                # ADI / BI / 发放率 / 点燃率 一律保留一位小数（0.0 / 1.0 / 100.0 / 50.0 等，D94）
+                for cn in ('ADI', 'BI', '灭蚊烟片发放率（%）', '灭蚊烟片点燃率（%）'):
                     if cn in hdr:
                         for rr in range(2, (ws.max_row or 1) + 1):
                             cell = ws.cell(row=rr, column=hdr[cn])

@@ -22,8 +22,9 @@ from mosquito.runner import process_file
 class App(object):
     def __init__(self, root):
         self.root = root
-        root.title('蚊媒监测数据处理工具')
-        root.geometry('780x660')
+        root.title('蚊媒监测数据处理工具（扫尾版）')
+        root.geometry('1500x820')
+        root.minsize(1180, 700)
         self.q = queue.Queue()
         self.running = False
 
@@ -31,9 +32,12 @@ class App(object):
         body = ttk.Frame(root, padding=10)
         body.pack(fill='both', expand=True)
         frm = ttk.Frame(body)                    # 左列：原输入项
-        frm.pack(side='left', fill='both', expand=True)
+        frm.grid(row=0, column=0, sticky='nsew')
         right = ttk.Frame(body)                  # 右列：病例信息输入表格（D90）
-        right.pack(side='left', fill='both', expand=True)
+        right.grid(row=0, column=1, sticky='nsew', padx=(10, 0))
+        body.columnconfigure(0, weight=1, uniform='col')
+        body.columnconfigure(1, weight=1, uniform='col')
+        body.rowconfigure(0, weight=1)
 
         # 总库表文件（唯一输入）
         ttk.Label(frm, text='输入总库表文件：').grid(row=0, column=0, sticky='w', **pad)
